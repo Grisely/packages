@@ -182,6 +182,9 @@
 ///
 /// - acr (string): Acronym key
 #let mark-acr-used(acr) = {
+  // Emit a usage marker so the use is visible to #acr() and #print-index()
+  // without reading the state (see #acr for why).
+  [#metadata(("use", acr))<acrostiche-use>]
   _acronyms.update(data => {
     let ndata = data
     // Change both booleans to mark it used until reset AND in the overall document.
@@ -191,35 +194,60 @@
   })
 }
 
+/// Replay the usage markers that appear before the current location and
+/// return whether the acronym is currently considered "used" there.
+///
+/// A "use" marker marks a usage, a "reset" marker clears it again. This
+/// replays the document order, which is stable across layout iterations,
+/// unlike state folds (see #acr).
+#let __acrostiche-used-before(key) = {
+  let used = false
+  for marker in query(selector(label("acrostiche-use")).before(here())) {
+    let (kind, marker-key) = marker.value
+    if marker-key == key {
+      used = kind == "use"
+    }
+  }
+  used
+}
+
 /// Display an acronym.
 ///
 /// Expands the acronym if it is used for the first time.
+///
+/// The first-use decision is derived from invisible usage marker elements
+/// instead of the state flags. State folds depend on the exact positions of
+/// the update elements in the layout, which makes a state-based decision
+/// sensitive to pagination and to content that is re-materialized in a
+/// different order than it was created (e.g. sorted lists of entries stored
+/// in a state). Such documents may fail to converge. Queries in contrast
+/// only depend on the document order, which is stable.
 ///
 /// - acr (string): Acronym key
 /// - plural (bool): Plural version of the definition
 /// - cap (bool): Capitalize the first letter if the definition is a string
 #let acr(acr, plural: false, cap: false) = {
-  // Test if the state for this acronym already exists and if the acronym was already used
-  // to choose what to display.
+  // Test if the acronym is defined.
   context {
     let acronyms = _acronyms.get()
-    if acr in acronyms {
-      let already-used = acronyms.at(acr).at(1)
-      if already-used {
-        let short = display-short(acr, plural: plural)
-        // test if a clickable index is used in the document to add a link in the acronym
-        if _acrostiche-index.final() {
-          short = link(label("acrostiche-" + acr), short)
-        }
-        short
-      } else {
-        display-full(acr, plural: plural, cap: cap)
-      }
-    } else {
+    if acr not in acronyms {
       panic("Cannot reference an undefined acronym: " + acr)
     }
+    let already-used = __acrostiche-used-before(acr)
+    let shown = if already-used {
+      let short = display-short(acr, plural: plural)
+      // test if a clickable index is used in the document to add a link in the acronym
+      if _acrostiche-index.final() {
+        short = link(label("acrostiche-" + acr), short)
+      }
+      short
+    } else {
+      display-full(acr, plural: plural, cap: cap)
+    }
+    // The usage marker is emitted after the shown text, so a use never
+    // counts as a previous use of itself.
+    [#shown#metadata(("use", acr))<acrostiche-use>]
   }
-  mark-acr-used(acr)
 }
 
 // argument renamed acronym to differentiate with function acr
@@ -247,19 +275,17 @@
 /// Resetting an acronym leads to its expansion on next use.
 /// It will be included in the index even after resetting if it was used before.
 ///
+/// The reset is recorded as a usage marker (see #acr), so it works without
+/// introducing state updates.
+///
 /// - acr (string): acronym key
 #let reset-acronym(acr) = {
   context {
     if not acr in _acronyms.get() {
       panic("Cannot reset an undefined acronym: " + acr)
     }
+    [#metadata(("reset", acr))<acrostiche-use>]
   }
-
-  _acronyms.update(data => {
-    let ndata = data
-    ndata.at(acr).at(1) = false
-    ndata
-  })
 }
 
 /// Reset all acronyms.
@@ -341,12 +367,16 @@
 
   context {
     let acr-list = if used-only {
-      // Select only acronyms where state is true at the end of the document.
-      _acronyms
-        .final()
-        .pairs()
-        .filter(((_, state)) => state.at(2))
-        .map(((acr, _)) => acr)
+      // Select acronyms that were used anywhere in the document. This is
+      // derived from the usage markers emitted by #acr() and #mark-acr-used()
+      // (see #acr for why the state flags are not read here). Filtering the
+      // statically ordered key list keeps the index order as before.
+      let used = query(selector(label("acrostiche-use")))
+        .map(marker => marker.value)
+        .filter(value => value.first() == "use")
+        .map(value => value.at(1))
+        .dedup()
+      _acronyms.get().keys().filter(key => key in used)
     } else {
       _acronyms.get().keys()
     }
